@@ -10,6 +10,7 @@ export function createCodexAuthBoundary(ports: {
   invalidatePiEnvironment(): void;
   publish(channel: string, payload: unknown): void;
   warn(message: string, fields: Record<string, unknown>): void;
+  onAuthBoundary?(event: 'login' | 'logout' | 'invalidation'): void;
 }) {
   return {
     async afterLogout(): Promise<void> {
@@ -17,12 +18,14 @@ export function createCodexAuthBoundary(ports: {
       ports.clearProxyAuthInjection();
       await ports.publishRuntimeRoute();
       ports.invalidatePiEnvironment();
+      ports.onAuthBoundary?.('logout');
     },
     async afterLogin(): Promise<void> {
       ports.clearBridgeCredentialCache();
       await ports.retireLocalHosts('Codex auth login');
       await ports.publishRuntimeRoute();
       ports.invalidatePiEnvironment();
+      ports.onAuthBoundary?.('login');
     },
     async afterInvalidation(reason: string, credentialScope: CredentialScope): Promise<void> {
       try {
@@ -33,6 +36,7 @@ export function createCodexAuthBoundary(ports: {
       }
       ports.publish(MAKER_PUSH.AUTH_STATE_CHANGED, { agentKind: 'codex', authenticated: false, errorReason: reason, credentialScope });
       ports.invalidatePiEnvironment();
+      ports.onAuthBoundary?.('invalidation');
     },
   };
 }

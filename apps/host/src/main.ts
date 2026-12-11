@@ -16,6 +16,7 @@ import { createRightSidebarTabsService } from '../../desktop/src/main/localDb/ip
 import { createHostPlatformTools } from './platform/tools.js';
 import { readHostDeviceName, readHostMachineStatus } from './platform/machine-status.js';
 import { createHostCodexRuntime, createHostSubscriptionFastPolicies } from './agent/codex-runtime.js';
+import { createHostCodexModelBackfill } from './agent/codex-model-backfill.js';
 import type { EngineKind } from '@cindy/maker-core';
 import { resolveMemoryScopeKey } from '@cindy/maker-core';
 import { createMakerMemoryEntriesService } from '../../desktop/src/main/maker-ipc/makerMemoryEntriesService.js';
@@ -1108,6 +1109,7 @@ const groupI18n = createMainI18n(() => [Intl.DateTimeFormat().resolvedOptions().
 const hostGroupTools = createHostGroupToolAuthority(groupI18n.t);
 let providerConfig: ReturnType<typeof createHostProviderConfig> | null = null;
 let codexRuntime: ReturnType<typeof createHostCodexRuntime> | null = null;
+let codexModelBackfill: ReturnType<typeof createHostCodexModelBackfill> | null = null;
 let activeCodexBinaryPath: string | null = null;
 let claudeProxy: ReturnType<typeof createHostClaudeProxyRuntime> | null = null;
 let orca: HostOrca | null = null;
@@ -1867,6 +1869,10 @@ async function ensureRuntime(ownerId: string): Promise<void> {
       config: providerConfig, modelAccess: modelAccess!, availabilityPolicy: availabilityPolicy!, mcp: mcpRuntime,
       publish: (channel, payload) => eventHub.publish({ type: 'plugin_push', channel, payload }),
       isProfileHeld: () => inputQueue.isHeldForDesktop(),
+      onAuthBoundary: (kind) => {
+        codexModelBackfill?.reset();
+        if (kind === 'login') void codexModelBackfill?.request();
+      },
       runtimeModelRequestPolicy: hostModelRequestPolicy,
     });
     }
@@ -1990,6 +1996,37 @@ async function ensureRuntime(ownerId: string): Promise<void> {
     runtime.agents = [...agentGraph.maker.listAvailableAgents()];
     runtime.agentLane = currentGateway() ? 'gateway-key' : 'claude-subscription';
     inputQueue.startIdleRelease();
+    if (codexRuntime) {
+      const activeGraph = agentGraph;
+      const activeCodex = codexRuntime;
+      codexModelBackfill?.reset();
+      codexModelBackfill = createHostCodexModelBackfill({
+        isCurrent: () =>
+          activeCodex.isCurrent() &&
+          agentGraph === activeGraph &&
+          !shuttingDown &&
+          !isAppSessionBoundaryPending(),
+        hasCodexLogin: () => activeCodex.native.hasLogin(),
+        hasCodexModels: () =>
+          (getActiveCatalog().providers.find((provider) => provider.id === 'openai')?.models.codex?.length ?? 0) > 0,
+        refreshLive: () =>
+          activeGraph.maker.refreshAgentLocalModels('codex', {
+            credentialMode: 'oauth-bearer',
+          }),
+        onApplied: () => {
+          activeGraph.refreshModels();
+          const stamp = getActiveDataOwnerPushStamp();
+          eventHub.publish({
+            type: 'plugin_push',
+            channel: MAKER_PUSH.PROVIDER_CHANGED,
+            payload: {},
+            ownerStamp: stamp,
+          });
+          tapWindowBroadcast(MAKER_PUSH.PROVIDER_CHANGED, {}, stamp);
+        },
+      });
+      void codexModelBackfill.request();
+    }
   }
   if (claudeBinary) {
     const ownerSession = activeOwnerScopeKey();
@@ -4348,6 +4385,8 @@ async function disposeOwnerRuntime(): Promise<void> {
     await attempt(() => inputQueue.dispose());
     await attempt(() => (agentGraph?.maker as { shutdown?: () => Promise<void> } | undefined)?.shutdown?.());
     await attempt(() => agentGraph?.piPackages.close());
+    codexModelBackfill?.reset();
+    codexModelBackfill = null;
     await attempt(() => codexRuntime?.close());
     await attempt(() => claudeProxy?.close());
     await attempt(() => mcpRuntime?.close());

@@ -178,6 +178,7 @@ export function createHostCodexRuntime(options: {
   mcp: ReturnType<typeof createHostMcpRuntime>;
   publish(channel: string, payload: unknown): void;
   isProfileHeld?: () => boolean;
+  onAuthBoundary?: (event: 'login' | 'logout' | 'invalidation') => void;
   runtimeModelRequestPolicy?: ReturnType<typeof import('../../../desktop/src/main/maker-ipc/runtimeModelRequestCore.js').createRuntimeModelRequestProxyPolicy>;
 }) {
   const owner = activeOwnerScopeKey();
@@ -255,6 +256,9 @@ export function createHostCodexRuntime(options: {
     clearBridgeCredentialCache: () => bridge.clearChatgptBridgeCredentialCache(),
     invalidatePiEnvironment: () => options.mcp.invalidatePiEnvironment(),
     publish, warn: (message, fields) => log.warn(message, fields),
+    onAuthBoundary: (event) => {
+      if (!closed && owner === activeOwnerScopeKey()) options.onAuthBoundary?.(event);
+    },
   });
   const invalidateNative = async (reason: string, context?: { providerId?: string; credentialGeneration?: string | null; credentialAttribution?: 'unproven' }) => {
     check();
