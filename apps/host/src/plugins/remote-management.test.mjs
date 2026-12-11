@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
@@ -8,6 +9,7 @@ import test from 'node:test';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { getTableColumns, getTableName } from 'drizzle-orm';
+import { PLUGIN_API_SCHEMA_VERSION } from '@cindy/plugin-protocol';
 import { AgentNetSocket } from '@cindy/agent-net';
 import { approveJoin, createJoinRequest, createPrivateNetwork, generateIdentity, startAgentNetRelay } from '@cindy/agent-net-relay';
 import { AgentNetClient, submitJoin } from '@cindy/agent-net-relay/client';
@@ -29,7 +31,10 @@ import { chromiumUnavailable, testChromiumExecutable } from '../test-support/hoo
 import { writeTestCindyPackage } from '../../../desktop/src/main/cindy-brain/__tests__/cindyPackageFixture.ts';
 import { ghostInstallApprovalToken } from '../../../desktop/src/shared/ghost.ts';
 import { ownerScopedPath } from '../../../desktop/src/main/dataOwnerPath.ts';
-import { commitVolatileAppSession } from '../../../desktop/src/main/appSessionState.ts';
+import { commitVolatileAppSession, getActiveDataOwnerPushStamp } from '../../../desktop/src/main/appSessionState.ts';
+import { PluginMarketApi } from '../../../desktop/src/main/plugin-market/api.ts';
+import { developmentPluginObjectUrlOptions } from '../../../desktop/src/main/plugin-market/downloadCore.ts';
+import { createHostPluginMarket } from './plugin-market.ts';
 import { clearCurrentDbClient, setCurrentDbClient } from '../../../desktop/src/main/localDb/client/current.ts';
 import { createDbClientForHandle } from '../../../desktop/src/main/localDb/client/createDbClientForHandle.ts';
 import { pluginTaskRequests, sessions } from '../../../desktop/src/main/localDb/schema.ts';
@@ -362,4 +367,248 @@ test('Host serves plugin management to certified controllers and binds package c
   const revoked = await phone.management('snapshot', { read: 'installed' }).catch(() => ({ ok: false }));
   assert.equal(revoked.ok, false);
   assert.equal((await desk.management('snapshot', { read: 'installed' })).ok, true);
+});
+
+test('Host exposes official plugin market capabilities, detail, and interactive install over Device Link', {
+  timeout: 50_000,
+}, async t => {
+  const cleanup = lifoCleanup(t);
+  const profile = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-host-remote-market-')));
+  cleanup.after(() => fs.rm(profile, { recursive: true, force: true }));
+  const hostIdentity = generateIdentity('plugin-market-host');
+  const { root, bootstrap } = createPrivateNetwork('Plugin market fixture', hostIdentity);
+  const ownerId = bootstrap.ownerCertificate.subject;
+  configureHostOwner({ userDataDir: profile, ownerId });
+  cleanup.after(() => commitVolatileAppSession('signed-out', null, true));
+  const relay = await startAgentNetRelay({ dataDir: path.join(profile, 'relay'), bootstrap });
+  cleanup.after(() => relay.close());
+  const module = await WebAssembly.compile(await fs.readFile(
+    new URL('../../../../packages/agent-net-core/prebuilt/core.wasm', import.meta.url),
+  ));
+  const hostApi = new AgentNetClient(relay.url, hostIdentity, bootstrap.ownerCertificate, bootstrap.rootPublicKey);
+  const openSocket = (api) => AgentNetSocket.open({
+    client: api, userId: ownerId, module, udp: false, lanDiscovery: false,
+  });
+  const desktopMember = generateIdentity('plugin-market-desktop');
+  const { joinCode } = await hostApi.request('POST', '/join-codes');
+  const join = createJoinRequest(desktopMember, bootstrap.networkId, joinCode, 'plugin-market-desktop', 'fixture-secret');
+  await submitJoin(relay.url, join);
+  const cert = approveJoin(root, join, 'fixture-secret', ownerId);
+  await hostApi.request('POST', '/join-requests/' + join.requestId + '/approve', { certificate: cert });
+  const desktopApi = new AgentNetClient(relay.url, desktopMember, cert, bootstrap.rootPublicKey);
+
+  configureGhostSnapshotProcess(parent => createSnapshotProcess(parent));
+  const manager = createHostGhostManager({ userDataDir: profile, ownerId, log: console });
+  cleanup.after(() => manager.disposeNotificationIndex());
+  const runtime = await createHostPluginRuntime({
+    profileDir: profile, ownerId, manager,
+    assets: { bridgeSource: '', nodeWorker: null, libraryWorker: null, executablePath: null, close: async () => {} },
+    credentials: { read: () => null, write: () => {}, remove: () => {} },
+    getLoginEmail: () => null, getSession: () => undefined, invalidateFileConfirmations() {}, requestFileConfirmation: async () => false,
+    modelRouteSources: () => ({ localViews: async () => [], localAgents: () => [] }),
+    appContext: () => ({ ok: true, context: { region: 'global', locale: 'en' } }),
+    publish: () => {},
+  });
+  cleanup.after(() => runtime.close());
+
+  const pluginId = 'cremotemarket000000000001';
+  const releaseId = 'rel-remote-100';
+  const manifest = {
+    schemaVersion: 3, minCindyVersion: '0.0.0', id: 'remote-official-plugin', name: 'Remote Official Plugin',
+    version: '1.0.0', description: 'Remote market test', author: 'Cindy Official', entry: 'main.js',
+    readme: { en: 'README.md' },
+  };
+  const pkgPath = await writeTestCindyPackage(path.join(profile, 'remote-official.cindy'), manifest, {
+    'main.js': '// ok\n',
+    'README.md': '# Remote Official Plugin\n\nOver Device Link.\n',
+  });
+  const pkgBytes = await fs.readFile(pkgPath);
+  const pkgSha256 = createHash('sha256').update(pkgBytes).digest('hex');
+
+  let baseUrl = '';
+  const summaryPayload = () => ({
+    id: pluginId,
+    ghostId: manifest.id,
+    name: manifest.name,
+    description: manifest.description,
+    author: manifest.author,
+    publisherKind: 'official',
+    scope: 'public',
+    namespace: null,
+    organizationId: null,
+    defaultInstall: false,
+    currentRelease: {
+      id: releaseId,
+      version: manifest.version,
+      sha256: pkgSha256,
+      sizeBytes: pkgBytes.length,
+      publishedAt: '2026-12-10T00:00:00.000Z',
+      icon: null,
+    },
+  });
+  const marketServer = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url ?? '/', baseUrl);
+    if (reqUrl.pathname === '/dev-local/object') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(pkgBytes.length) });
+      res.end(pkgBytes);
+      return;
+    }
+    const json = (status, body) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    const chunks = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    if (req.method === 'GET' && reqUrl.pathname === '/api/plugins/catalog') {
+      return json(200, {
+        schemaVersion: PLUGIN_API_SCHEMA_VERSION,
+        plugins: [summaryPayload()],
+        nextCursor: null,
+        currentOrganization: null,
+        counts: { all: 1, public: 1, organization: 0, personal: 0, official: 1, community: 0 },
+      });
+    }
+    if (req.method === 'POST' && reqUrl.pathname === '/api/plugins/resolve') {
+      const parsed = JSON.parse(bodyText || '{}');
+      return json(200, {
+        schemaVersion: PLUGIN_API_SCHEMA_VERSION,
+        results: (parsed.targets ?? []).map(target => (
+          target.pluginId === pluginId || target.ghostId === manifest.id
+            ? { key: target.key, status: 'available', plugin: summaryPayload(), matchesQuery: true }
+            : { key: target.key, status: 'unavailable' }
+        )),
+        removals: [],
+        currentOrganization: null,
+      });
+    }
+    if (req.method === 'GET' && reqUrl.pathname === `/api/plugins/${pluginId}`) {
+      return json(200, {
+        schemaVersion: PLUGIN_API_SCHEMA_VERSION,
+        plugin: {
+          ...summaryPayload(),
+          currentRelease: { ...summaryPayload().currentRelease, manifest: { ...manifest, namespace: null } },
+          ...(reqUrl.searchParams.has('readmeLocale')
+            ? { readme: { path: 'README.md', markdown: '# Remote Official Plugin\n\nOver Device Link.\n', images: [] } }
+            : {}),
+        },
+        ...(reqUrl.searchParams.get('includeUpdates') === 'true' ? { updates: [] } : {}),
+      });
+    }
+    if (req.method === 'GET' && reqUrl.pathname === `/api/plugins/${pluginId}/releases/${releaseId}/download`) {
+      return json(200, {
+        pluginId,
+        releaseId,
+        ghostId: manifest.id,
+        namespace: null,
+        url: `${baseUrl}/dev-local/object?releaseId=${releaseId}`,
+        sizeBytes: pkgBytes.length,
+        sha256: pkgSha256,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      });
+    }
+    json(404, { code: 'NOT_FOUND', message: 'Unhandled route' });
+  });
+  await new Promise(resolve => marketServer.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${marketServer.address().port}`;
+  cleanup.after(() => new Promise((resolve, reject) => marketServer.close(err => (err ? reject(err) : resolve()))));
+
+  const api = new PluginMarketApi(
+    async (apiPath, options) => {
+      options.beforeHop?.(baseUrl);
+      const response = await fetch(`${baseUrl}${apiPath}`, {
+        method: options.method ?? 'GET',
+        headers: options.body !== undefined ? { 'content-type': 'application/json' } : undefined,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      });
+      const data = await response.json();
+      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { statusCode: response.status, ...data });
+      return data;
+    },
+    () => '1.0.0',
+    () => baseUrl,
+    Date.now,
+    undefined,
+    () => developmentPluginObjectUrlOptions(baseUrl, true),
+  );
+  const stamp = getActiveDataOwnerPushStamp();
+  const market = createHostPluginMarket({
+    api,
+    endpoint: () => baseUrl,
+    runtime,
+    getOwner: () => ({ mode: 'cloud', dataOwnerId: ownerId, generation: stamp.ownerGeneration }),
+    getUser: () => ({ id: ownerId, name: 'Remote Tester', email: 'remote@example.com', avatar: null, membershipKind: 'free' }),
+    isBoundaryPending: () => false,
+    isProfileHeld: () => false,
+    hasRunningTurns: () => false,
+    downloadRequest: async (url, init) => ({ response: await fetch(url, init) }),
+    allowDevelopmentObjectOrigin: true,
+    initialSyncDelayMs: null,
+  });
+  cleanup.after(() => market.dispose());
+
+  const host = createHostDeviceLink({
+    profileDir: profile, version: 'test', worktree: createHostWorktreeLifecycle(profile),
+    sessionInTurn: () => false, getWsUrl: () => 'ws://127.0.0.1',
+    getToken: async () => 'local-test', canRegister: () => true,
+    createWebSocket: () => openSocket(hostApi),
+    invoke: async () => ({ status: 200, body: {} }),
+    subscribe: () => () => {},
+    createRuntimeSession: async () => ({}), closeRuntimeSession: async () => {},
+    disableShareAvailability: async () => {},
+    remotePlugins: { runtime, market: market.remoteMarket },
+  });
+  cleanup.after(() => host.stop());
+  await host.setEnabled(true);
+  await until(() => host.state().status === 'online');
+
+  const client = new DeviceLinkClient({
+    getWsUrl: () => 'ws://127.0.0.1', getToken: async () => 'local-test',
+    getHello: () => ({ deviceName: 'plugin-market-desktop', platform: 'darwin', appVersion: 'test', remoteControlEnabled: false, busy: false }),
+    createWebSocket: () => openSocket(desktopApi),
+  });
+  cleanup.after(() => client.stop());
+  client.start();
+  await client.waitUntilOnline(4_000);
+  await client.openLink(hostIdentity.deviceId, { controllerName: 'plugin-market-desktop', protocolVersion: PROTOCOL_VERSION, appVersion: 'test' }, 5_000);
+
+  const callManagement = async (action, input) => {
+    const response = await client.invoke(hostIdentity.deviceId, {
+      channel: REMOTE_RESOURCE_INVOKE_CHANNEL,
+      args: [{ collectionId: PLUGIN_COLLECTION, actionId: `management:${action}`, client: clientOptions, input }],
+    });
+    assert.equal(response.ok, true, JSON.stringify(response.error));
+    return response.result.result;
+  };
+
+  const caps = await callManagement('snapshot', { read: 'capabilities' });
+  assert.equal(caps.catalogPaging, true);
+  assert.equal(caps.installSource, true);
+
+  const installedSnap = await callManagement('snapshot', { read: 'installed' });
+  assert.equal(installedSnap.market.unavailableReason, null);
+  assert.equal(installedSnap.installSource, true);
+
+  const catalogPage = await callManagement('snapshot', { read: 'catalog', query: { scope: 'public' } });
+  assert.equal(catalogPage.unavailableReason, null);
+  assert.equal(catalogPage.items.find(item => item.pluginId === pluginId)?.installState, 'not-installed');
+
+  const marketDetail = await callManagement('market-detail', { pluginId });
+  assert.equal(marketDetail.pluginId, pluginId);
+  assert.ok(marketDetail.readme?.markdown.includes('Over Device Link.'));
+
+  const operationId = randomUUID();
+  await callManagement('begin', { kind: 'install', operationId, pluginId, expectedReleaseId: releaseId });
+  const pending = await until(() => callManagement('operation', { operationId }), result => result.phase !== 'running');
+  assert.equal(pending.phase, 'confirmation', JSON.stringify(pending));
+  assert.equal(pending.consent.facts.kind, 'install');
+
+  await callManagement('answer', { operationId, requestId: pending.consent.requestId, confirmed: true });
+  const finished = await until(() => callManagement('operation', { operationId }), result => result.phase !== 'running');
+  assert.equal(finished.phase, 'succeeded', JSON.stringify(finished));
+
+  const installed = (await manager.listAsync()).find(g => g.manifest.id === manifest.id && g.namespace === null);
+  assert.ok(installed && installed.manifest.version === '1.0.0');
+  const ledgerRecord = Object.values(runtime.identity.ledger.read().installations).find(r => r.pluginId === pluginId);
+  assert.equal(ledgerRecord?.source, 'market');
 });

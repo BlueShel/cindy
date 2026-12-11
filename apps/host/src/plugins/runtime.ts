@@ -60,9 +60,24 @@ import { GhostHandoffStore } from '../../../desktop/src/main/cindy-brain/handoff
 import { readBoundedHandleRange } from '../../../desktop/src/main/utils/readBoundedFile.js';
 import { spawnResidentGhost } from '../../../desktop/src/main/cindy-brain/residentGhost.js';
 import { setPluginEnabled } from '../../../desktop/src/main/cindy-brain/pluginEnableService.js';
-import { ghostInstallApprovalToken, ghostRequiresCindyAccount, type InstalledGhost, type GhostAppContextResult } from '../../../desktop/src/shared/ghost.js';
+import {
+  ghostInstallApprovalToken,
+  ghostRequiresCindyAccount,
+  type GhostManifest,
+  type InstalledGhost,
+  type GhostAppContextResult,
+} from '../../../desktop/src/shared/ghost.js';
 import type { SupportedLocale } from '../../../desktop/src/shared/locale.js';
-import { installedGhostStoragePart, installedGhostPhysicalRelId, findInstalledGhostByInstanceId, findInstalledGhostByIdentity, createPluginLogicalIdentity, LOCAL_PLUGIN_NAMESPACE } from '../../../desktop/src/shared/pluginIdentity.js';
+import {
+  installedGhostStoragePart,
+  installedGhostPhysicalRelId,
+  findInstalledGhostByInstanceId,
+  findInstalledGhostByIdentity,
+  createPluginLogicalIdentity,
+  LOCAL_PLUGIN_NAMESPACE,
+  blockedInstanceRegistryMarketError,
+  organizationMarketPlacementError,
+} from '../../../desktop/src/shared/pluginIdentity.js';
 import { matchesHostIpcOwnerStamp, type HostIpcOwnerStamp } from '@cindy/maker-shared/host-ipc-registry';
 import { getAppCapabilities } from '../../../desktop/src/main/appCapabilities.js';
 import { activeOwnerScopeKey, getActiveAppSession, getActiveDataOwnerPushStamp, isAppSessionBoundaryPending, onAppSessionInvalidated, type ActiveAppSession } from '../../../desktop/src/main/appSessionState.js';
@@ -108,10 +123,47 @@ import { throwIpcError } from '../../../desktop/src/main/utils/ipcValidate.js';
 import { withGhostInstallLock } from '../../../desktop/src/main/cindy-brain/ghostInstallLock.js';
 import { assertGhostEngineInterruptionConsent, verifyGhostPackageApproval, type GhostInstallConsentDecision } from '../../../desktop/src/main/cindy-brain/ghostInstallConsent.js';
 import { classifyGhostLocalUpdateSource } from '../../../desktop/src/main/cindy-brain/ghostLocalUpdateSource.js';
+import { installApprovedGhostPackage } from '../../../desktop/src/main/cindy-brain/ghostPackageInstallCore.js';
+import {
+  bindPendingMarketRecordToInspectedPackage,
+  type GhostFirstPartyPendingMarketRecord,
+} from '../../../desktop/src/main/cindy-brain/ghostFirstPartyFacts.js';
+import { isReservedConnectionPluginSlug } from '../../../desktop/src/main/cindy-brain/connectionAudienceResolver.js';
+import { ghostTokenBrokerInstallError } from '../../../desktop/src/main/cindy-brain/ghostTokenBrokerInstallError.js';
+import { ghostBrokerRedirectPortInstallError } from '../../../desktop/src/main/cindy-brain/ghostBrokerRedirectPort.js';
+import { ghostManifestDigest } from '../../../desktop/src/main/plugin-market/ledger.js';
 import { throwHostPluginInstallError, throwHostPluginMutationError } from './remote-mutation-errors.js';
 import { revealAllPluginHiddenTasks, revokePluginTaskOwnership } from '../../../desktop/src/main/maker-ipc/pluginHiddenTasks.js';
 import { createSetSessionHidden } from '../../../desktop/src/main/localDb/ipc/sessionHiddenCore.js';
 import { getDbClient } from '../../../desktop/src/main/localDb/client/current.js';
+
+export interface HostMarketGhostCommitEvidence {
+  rawManifestSha256: string;
+  legacyManifestDigest: string;
+  canonicalManifest: GhostManifest;
+}
+
+export interface InstallOrUpdateHostMarketPackageOptions {
+  file: string;
+  ghostId: string;
+  version: string;
+  pluginId: string;
+  namespace: string | null;
+  expectedPackageSha256: string;
+  consent: GhostInstallConsentDecision;
+  pendingMarketRecord: GhostFirstPartyPendingMarketRecord;
+  sourceChanged?: boolean;
+  expectedInstalledApproval?: string;
+  reclaimLegacyBareInstance?: boolean;
+  officialCindyGithub?: boolean;
+  beforeRuntimeStopInLock?: () => void;
+  beforeCommitInLock?: () => void;
+  assertCurrent: () => void;
+  afterCommitInLock?: (
+    installed: InstalledGhost,
+    evidence: HostMarketGhostCommitEvidence,
+  ) => void | Promise<void>;
+}
 
 type InspectedPackage = Exclude<Awaited<ReturnType<GhostManager['inspect']>>, { rejection: unknown }>;
 let activeRuntimeProbe: ((id: string) => boolean) | null = null;
@@ -1427,6 +1479,191 @@ export async function createHostPluginRuntime(options: PluginRuntimeOptions) {
       }
     }));
   }
+  async function installOrUpdateMarketPackage(
+    params: InstallOrUpdateHostMarketPackageOptions,
+  ): Promise<{ ghost: InstalledGhost; evidence: HostMarketGhostCommitEvidence }> {
+    const check = () => {
+      params.assertCurrent();
+      assertPluginAvailable();
+    };
+    if (params.sourceChanged) {
+      throwIpcError('UNSUPPORTED_CAPABILITY', 'Source replacement archival is not supported on headless Host');
+    }
+    return scheduleInstallationChange(() => withGhostInstallLock(params.ghostId, async () => {
+      check();
+      const registryError = blockedInstanceRegistryMarketError(options.manager.isInstanceRegistryBlocked());
+      if (registryError) throwIpcError('PRECONDITION_FAILED', registryError);
+
+      const inspected = await options.manager.inspect(params.file, 'stored-release');
+      check();
+      if ('rejection' in inspected) throwHostPluginInstallError(inspected.rejection);
+      if (isReservedConnectionPluginSlug(inspected.canonicalManifest.id)) {
+        throwIpcError('GHOST_ID_RESERVED', 'This plugin ID is reserved');
+      }
+      if (
+        inspected.canonicalManifest.id !== params.ghostId ||
+        inspected.canonicalManifest.version !== params.version ||
+        inspected.packageSha256 !== params.expectedPackageSha256
+      ) {
+        throwIpcError('GHOST_FILE_INVALID', 'Downloaded Plugin package identity changed');
+      }
+      const brokerError = ghostBrokerRedirectPortInstallError(inspected.canonicalManifest);
+      if (brokerError) throwIpcError(brokerError.code, brokerError.reason);
+
+      const installIdentity = createPluginLogicalIdentity(params.namespace, params.ghostId);
+      const installedBefore = findInstalledGhostByIdentity(options.manager.list(), installIdentity);
+      const placementError = organizationMarketPlacementError({
+        scope: params.pendingMarketRecord.scope,
+        requestedNamespace: params.namespace,
+        installedRelId: installedBefore ? installedGhostPhysicalRelId(installedBefore) : null,
+      });
+      if (placementError) throwIpcError('PRECONDITION_FAILED', placementError);
+
+      const hasTokenBroker = (inspected.canonicalManifest.network?.secrets ?? []).some(
+        secretItem => secretItem.oauth?.tokenBroker !== undefined,
+      );
+      if (hasTokenBroker) {
+        const targetId = installedBefore ? installedGhostStoragePart(installedBefore) : params.ghostId;
+        const authorized = identity.authorizeInstallTokenBroker(targetId, {
+          namespace: params.namespace,
+          legacyFirstPartyEligible: !params.sourceChanged && installedBefore != null &&
+            options.manager.readLegacyFirstPartyEligible(installedGhostStoragePart(installedBefore)),
+          marketRecord: bindPendingMarketRecordToInspectedPackage(
+            params.pendingMarketRecord,
+            inspected.packageSha256,
+          ),
+        });
+        if (!authorized) {
+          const authError = ghostTokenBrokerInstallError();
+          throwIpcError(authError.code, authError.reason);
+        }
+      }
+
+      const trustOverride =
+        params.officialCindyGithub === true &&
+        params.ghostId === 'cindy-github' &&
+        params.namespace == null
+          ? ('cindy-official' as const)
+          : undefined;
+      const evidence: HostMarketGhostCommitEvidence = {
+        rawManifestSha256: inspected.rawManifestSha256,
+        legacyManifestDigest: ghostManifestDigest(inspected.releasedLegacyDigestFormat),
+        canonicalManifest: inspected.canonicalManifest,
+      };
+      const approval = verifyGhostPackageApproval(
+        params.consent,
+        installedBefore,
+        inspected.manifest,
+        inspected.packageSha256,
+      );
+      if (installedBefore) assertGhostEngineInterruptionConsent(params.consent, installedBefore);
+
+      const release = mutation.acquire();
+      if (!installedBefore) {
+        try {
+          const committed = await installApprovedGhostPackage(
+            options.manager,
+            params.file,
+            {
+              ghostId: params.ghostId,
+              namespace: params.namespace,
+              enable: true,
+              notify: false,
+              manifestSource: 'stored-release',
+              registrySource: 'market',
+              pluginId: params.pluginId,
+              ...(params.reclaimLegacyBareInstance ? { reclaimLegacyBareInstance: true } : {}),
+              ...(trustOverride ? { trustOverride } : {}),
+              expectedPackageSha256: inspected.packageSha256,
+              consent: { decision: params.consent, manifest: inspected.manifest },
+              beforePackagePlacement: () => {
+                check();
+                params.beforeCommitInLock?.();
+              },
+            },
+            { reject: throwHostPluginInstallError, committed: () => {} },
+          );
+          await params.afterCommitInLock?.(committed, evidence);
+          options.manager.notifyRosterChanged();
+          await reconcile().catch(() => log.warn('plugin runtime reconciliation after market install failed'));
+          return { ghost: committed, evidence };
+        } finally {
+          release();
+        }
+      }
+
+      const pendingUninstall = options.manager.startupUninstallRejection(installedGhostPhysicalRelId(installedBefore));
+      if (pendingUninstall) {
+        release();
+        throwHostPluginInstallError(pendingUninstall);
+      }
+      const id = installedGhostStoragePart(installedBefore);
+      const token = params.expectedInstalledApproval;
+      if (!token) {
+        release();
+        throwIpcError('PRECONDITION_FAILED', 'Plugin approval state was not bound to the market update');
+      }
+      if (ghostInstallApprovalToken(installedBefore.approval) !== token) {
+        release();
+        throwIpcError('PRECONDITION_FAILED', 'Plugin approval state changed during the update');
+      }
+
+      let committed = false;
+      let safeToResume = true;
+      try {
+        params.beforeCommitInLock?.();
+        check();
+        params.beforeRuntimeStopInLock?.();
+        await stopInstallation(id, 'plugin-update');
+        check();
+        const currentTarget = requireInstallation(id, token);
+        if (currentTarget.dir !== installedBefore.dir) {
+          throwIpcError('PRECONDITION_FAILED', 'Plugin installation changed');
+        }
+        const result = await options.manager.update(params.file, {
+          ...approval,
+          notify: false,
+          manifestSource: 'stored-release',
+          expectedInstalledApproval: token,
+          expectedInstalledInstanceId: id,
+          expectedPackageSha256: inspected.packageSha256,
+          namespace: params.namespace,
+          ...(trustOverride ? { trustOverride } : {}),
+          withCredentialMutation: <T>(run: () => Promise<T>) => authorization.withMutationLock(id, run),
+          beforePackageCommit: () => {
+            check();
+            return authorization.oauth.prepareAccountsForChangedClients(
+              currentTarget.manifest,
+              inspected.canonicalManifest,
+              id,
+            );
+          },
+        });
+        if ('rejection' in result) {
+          safeToResume = !(result.rejection.code === 'io' && result.rejection.rollbackFailed);
+          throwHostPluginInstallError(result.rejection);
+        }
+        committed = true;
+        let updatedGhost = result.ghost;
+        await params.afterCommitInLock?.(updatedGhost, evidence);
+        if (updatedGhost.namespaceState === 'unconfirmed') {
+          check();
+          updatedGhost = await options.manager.confirmUpdatedInstanceNamespace(
+            updatedGhost,
+            params.sourceChanged ? params.pluginId : undefined,
+          );
+        }
+        suspended.delete(id);
+        runtime.resetFuse(id);
+        options.manager.notifyRosterChanged();
+        await reconcile().catch(() => log.warn('plugin runtime reconciliation after market update failed'));
+        return { ghost: updatedGhost, evidence };
+      } finally {
+        try { if (!committed && safeToResume) await restoreAfterRejectedChange(id); }
+        finally { release(); }
+      }
+    }));
+  }
   async function dispose() {
     closed = true; stopSignal.abort();
     const retiring = retirement.retireAllForAccountBoundary();
@@ -1603,7 +1840,7 @@ export async function createHostPluginRuntime(options: PluginRuntimeOptions) {
       return sandbox.openPage(ghost, file);
     },
     pauseForDesktop, resumeAfterDesktop,
-    setEnabled, uninstall, prepareAgentPluginUninstall, captureManagementMutation, assertLocalPackageUpdate, updateLocalPackage,
+    setEnabled, uninstall, prepareAgentPluginUninstall, captureManagementMutation, assertLocalPackageUpdate, updateLocalPackage, installOrUpdateMarketPackage,
     close() { return closing ??= dispose(); },
   };
 }

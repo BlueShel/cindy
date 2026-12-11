@@ -155,6 +155,7 @@ import { matchesHostIpcOwnerStamp } from '@cindy/maker-shared/host-ipc-registry'
 import { captureReplyIdentity } from './assembly/reply-scope.js';
 import { isIpcError } from '../../desktop/src/shared/ipc-errors.js';
 import { createHostRemotePluginManagement } from './plugins/remote-management.js';
+import type { RemotePluginManagementDeps } from '../../desktop/src/main/cindy-brain/remotePluginManagement.js';
 import type { createHostPluginRuntime } from './plugins/runtime.js';
 import { createHostPackageFilePeer } from './plugins/package-file-peer.js';
 import { createTelegramRemoteControl, type TelegramRemoteSource } from '../../desktop/src/main/device-link/telegramRemoteControl.js';
@@ -311,6 +312,7 @@ export interface HostDeviceLinkPorts {
   invalidatePluginOauth?(peer?: string): void;
   remotePlugins?: {
     runtime: Awaited<ReturnType<typeof createHostPluginRuntime>>;
+    market?: RemotePluginManagementDeps['market'];
     transfer?: Pick<Parameters<typeof createHostPackageFilePeer>[0], 'executablePath' | 'iceServers'>;
   };
   subscribe(listener: (event: any) => void): () => void;
@@ -1725,6 +1727,7 @@ export function createHostDeviceLink(deps: HostDeviceLinkPorts) {
       captureLink: capturePluginLink,
       captureReceipt: capturePluginReceipt,
       takePackage: packagePeer?.take,
+      ...(remotePlugins.market ? { market: remotePlugins.market } : {}),
     });
     resources.register(pluginManagement.provider);
   }

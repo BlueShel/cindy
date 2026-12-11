@@ -338,6 +338,7 @@ import { assertSavedRemotePluginTaskRouteUnchanged } from './agent/plugin-task-r
 import { isPluginTaskAgentDeviceId } from '../../desktop/src/shared/pluginTasks.js';
 import { createHostAuxiliaryModelChain } from './agent/auxiliary-model-chain.js';
 import { createHostPluginMarketFetcher, createHostPluginMarketReads } from './plugins/plugin-market-reads.js';
+import { createHostPluginMarket } from './plugins/plugin-market.js';
 import { PluginMarketApi } from '../../desktop/src/main/plugin-market/api.js';
 import { getPluginHarnessRegistry } from '../../desktop/src/main/cindy-brain/pluginHarnesses.js';
 import { pluginEngineModelsOf, pluginEngineSettingsOf } from '../../desktop/src/main/maker-ipc/pluginEnginesIpc.js';
@@ -834,6 +835,7 @@ function adoptAuthenticatedAccount(
     accountUser = { ...user, name: shown.name, avatar: shown.avatar };
     account = { authenticated: true, realm };
     refreshByokOwner();
+    hostPluginMarket?.notifyOwnerChanged();
   }, source);
 }
 
@@ -1172,6 +1174,7 @@ function publishGhostRoster(ghosts: Awaited<ReturnType<NonNullable<typeof plugin
 }
 let plugins: Awaited<ReturnType<typeof createHostPluginRuntime>> | null = null;
 let pluginEngines: ReturnType<typeof createHostPluginEngines> | null = null;
+let hostPluginMarket: ReturnType<typeof createHostPluginMarket> | null = null;
 let pluginGateway: ReturnType<typeof createHostPluginGateway> | null = null;
 let ownerMcpDuplicates: ReturnType<typeof createHostMcpDuplicateChoices> | null = null;
 let readBotModelSelectionForMcp: ((
@@ -1676,6 +1679,42 @@ async function ensureRuntime(ownerId: string): Promise<void> {
     publish: (channel, payload) => eventHub.publish({ type: 'plugin_push', channel, payload }),
   });
 
+  const marketRuntime = plugins;
+  hostPluginMarket?.dispose();
+  hostPluginMarket = createHostPluginMarket({
+    api: pluginMarketApi,
+    endpoint: pluginMarketBaseUrl,
+    runtime: marketRuntime,
+    getOwner: () => {
+      const stamp = getActiveDataOwnerPushStamp();
+      return {
+        mode: account.authenticated ? 'cloud' : 'local',
+        dataOwnerId: stamp.dataOwnerId,
+        generation: stamp.ownerGeneration,
+      };
+    },
+    getUser: () => accountUser,
+    isBoundaryPending: isAppSessionBoundaryPending,
+    isProfileHeld: () => inputQueue.isHeldForDesktop(),
+    hasRunningTurns: () => inputQueue.hasRunningTurns(),
+    downloadRequest: (url, init) => hostOutbound.guardedOutboundFetch(url, { ...init, credentials: 'omit' }, () => {
+      if (!marketRuntime.current() || isAppSessionBoundaryPending() || inputQueue.isHeldForDesktop()) {
+        throw new DownloadError('URL_POLICY', 'Plugin download authorization changed');
+      }
+    }),
+    allowDevelopmentObjectOrigin: false,
+    onPluginUpdated: ghost => {
+      if (ghost.manifest.harnesses?.length) {
+        void Promise.resolve(pluginEngines?.refresh(ghost.manifest.id)).catch(error =>
+          hostLog.warn('plugin engine refresh after market update failed', {
+            ghostId: ghost.manifest.id,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+      }
+    },
+    log: createLogger('plugin-market'),
+  });
+
   if (!plugins.pluginPauseFailure() && pluginManager.hasPendingMutationRecovery()) await pluginManager.retryInterruptedMutationsAfterDbReady();
 
   pluginGateway = createHostPluginGateway({ runtime: plugins, profileDir: dataDir, ownerId,
@@ -1965,6 +2004,7 @@ async function ensureRuntime(ownerId: string): Promise<void> {
   await plugins.reconcile();
   if (agentGraph) runtime.agents = [...agentGraph.maker.listAvailableAgents()];
   await pluginGateway.refresh();
+  if (!plugins.pluginPauseFailure()) hostPluginMarket?.start();
   await startProfileCoexistence(dataDir, scanProfile);
   notifyProfileWritable();
   if (agentGraph) {
@@ -3557,6 +3597,8 @@ setPluginEngineBackgroundWorkListener((sessionId, active, options) => {
     active,
     turnStarting: options.turnStarting,
   });
+  if (active) hostPluginMarket?.notifyGlobalBusyActivity();
+  else hostPluginMarket?.notifyPluginEngineIdle();
 });
 
 const sessionMove = createHostSessionMovePorts({
@@ -4290,6 +4332,8 @@ async function disposeOwnerRuntime(): Promise<void> {
     await attempt(() => providerConfig?.close());
     taskRuntimePlugins = null;
     setGhostToolApprovalResolver(null);
+    hostPluginMarket?.dispose();
+    hostPluginMarket = null;
     const stopPlugins = plugins?.close();
     const stopApps = pluginGateway?.close();
     const drainedPlugins = stopPlugins?.then(() => {}, error => { errors.push(error); });
@@ -5549,6 +5593,7 @@ function startDeviceLink(): void {
     },
     remotePlugins: plugins ? {
       runtime: plugins,
+      ...(hostPluginMarket ? { market: hostPluginMarket.remoteMarket } : {}),
       transfer: chromiumReadiness?.available && chromiumExecutable ? {
         executablePath: chromiumExecutable,
         iceServers: () => resolveDesktopIceServers(() => serverApi(REMOTE_DESKTOP_ICE_CONFIG_PATH, {
