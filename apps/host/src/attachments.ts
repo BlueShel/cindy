@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { isAttachmentOssRef, isPeerAttachmentRef } from '@cindy/device-link';
+import { isAttachmentOssRef, isPeerAttachmentRef, parseAttachmentOssRef, type AttachmentIntegrity } from '@cindy/device-link';
 import { createAttachmentNormalizer, type AttachmentNormalizerIO } from '../../desktop/src/main/maker-ipc/normalizeAttachments.js';
 import { buildMakerUserMessage, type AgentInputQueuedMessage } from '../../desktop/src/shared/agentInputQueue.js';
 import { createImageCacheStore } from '../../desktop/src/main/imageCacheStore.js';
@@ -17,8 +17,13 @@ import { hostBlobStore, hostMediaIngest, hostMediaJournal } from './media-store.
 
 const log = createLogger('host-attachments');
 const processOwner = { instanceId: randomUUID(), processId: process.pid };
-const unsupportedRemote = () => throwIpcError('UNSUPPORTED_CAPABILITY',
+const unsupportedRemote = (): never => throwIpcError('UNSUPPORTED_CAPABILITY',
   'Remote attachments require the shared relay transfer service, which Host has not connected yet');
+
+export interface HostRemoteAttachmentTransfer {
+  downloadToFile(ossKey: string, destination: string, integrity?: AttachmentIntegrity): Promise<void>;
+  removeRemote(ossKey: string): Promise<void>;
+}
 
 export function createHostAttachments(deps: {
   getOwner(): CurrentDbClientSnapshot | null;
@@ -28,11 +33,24 @@ export function createHostAttachments(deps: {
   blobStore?: typeof hostBlobStore;
   ingest?: typeof hostMediaIngest;
   journal?: typeof hostMediaJournal;
+  getRemoteTransfer?: () => HostRemoteAttachmentTransfer | null;
 }) {
   const blobs = deps.blobStore ?? hostBlobStore;
   const images = deps.imageCacheStore ?? createImageCacheStore(getUserDataDir);
   const ingest = deps.ingest ?? hostMediaIngest;
   const journal = deps.journal ?? hostMediaJournal;
+  const requireRemoteTransfer = (): HostRemoteAttachmentTransfer => {
+    const transfer = deps.getRemoteTransfer?.();
+    if (!transfer) return unsupportedRemote();
+    return transfer;
+  };
+  const materializeRemote: AttachmentNormalizerIO['materializeRemoteAttachment'] = async (ref, destination, integrity) => {
+    if (!ref.ossKey) unsupportedRemote();
+    await requireRemoteTransfer().downloadToFile(ref.ossKey, destination, integrity);
+  };
+  const removeRemote: AttachmentNormalizerIO['removeRemote'] = async (ossKey) => {
+    await requireRemoteTransfer().removeRemote(ossKey);
+  };
   const operations = new AsyncLocalStorage<{ owner: CurrentDbClientSnapshot; check(): void; error?: unknown }>();
   const captureIO = (): AttachmentNormalizerIO => {
     const operation = operations.getStore();
@@ -55,8 +73,8 @@ export function createHostAttachments(deps: {
           throw error;
         }
       },
-      materializeRemoteAttachment: async () => unsupportedRemote(),
-      removeRemote: async () => unsupportedRemote(),
+      materializeRemoteAttachment: materializeRemote,
+      removeRemote,
     };
   };
   const normalizer = createAttachmentNormalizer({
@@ -66,9 +84,12 @@ export function createHostAttachments(deps: {
     cindyMediaLedger: ledger,
     ingestMedia: ingest.ingestMedia,
     isRemoteAttachmentRef: (value): value is string => isAttachmentOssRef(value) || isPeerAttachmentRef(value),
-    parseRemoteAttachmentRef: () => unsupportedRemote(),
-    materializeRemoteAttachment: async () => unsupportedRemote(),
-    removeRemote: async () => unsupportedRemote(),
+    parseRemoteAttachmentRef: (value) => {
+      if (isPeerAttachmentRef(value)) unsupportedRemote();
+      return parseAttachmentOssRef(value);
+    },
+    materializeRemoteAttachment: materializeRemote,
+    removeRemote,
     captureIO,
     rejectAttachment: cause => {
       const failedIngest = operations.getStore()?.error;
@@ -100,7 +121,14 @@ export function createHostAttachments(deps: {
   async function validateRef(ref: string, allowCleanedImage = false): Promise<boolean> {
     const operation = operations.getStore()!;
     operation.check();
-    if (isAttachmentOssRef(ref) || isPeerAttachmentRef(ref)) unsupportedRemote();
+    if (Boolean(isPeerAttachmentRef(ref))) unsupportedRemote();
+    if (Boolean(isAttachmentOssRef(ref))) {
+      requireRemoteTransfer();
+      if (!parseAttachmentOssRef(ref)) {
+        throwIpcError('INVALID_PARAMS', 'Invalid remote attachment reference');
+      }
+      return true;
+    }
     let file = ref;
     let cachedImage = false;
     if (ref.startsWith('cindy-media://')) {

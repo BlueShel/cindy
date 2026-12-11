@@ -427,6 +427,8 @@ import { readHostSessionList, readHostSession } from './session-reads.js';
 import { createHostMessageStore, createHostMessageRecovery, imClaimPersistence } from './message-store.js';
 import { hostReviewPdf } from './assembly/review/pdf.js';
 import { createHostAttachments } from './attachments.js';
+import { createHostLocalMediaFetcher } from './media-fetch.js';
+import { createHostTaskMigrationHandler } from './task-project-move.js';
 import { createSubagentReadService } from '../../desktop/src/main/localDb/ipc/subagentReadService.js';
 import { createHostPiSubagentControl } from './agent/pi-subagent-control.js';
 import { configureUserDataDir, configureAppDataDir, getAppDataDir, getUserDataDir } from '../../desktop/src/main/userDataPath.js';
@@ -851,6 +853,7 @@ let currentSessionToken: string | null = null;
 let remoteIdentityReady = false;
 let currentDeviceId: string | null = null;
 let deviceLink: ReturnType<typeof createHostDeviceLink> | null = null;
+let hostMediaTransfer: ReturnType<typeof createMediaTransfer> | null = null;
 let remoteDaemonBridge: AttachedHostRemoteDaemonBridge | null = null;
 
 async function syncHostRemoteDaemonEdgeConfig(): Promise<void> {
@@ -2493,7 +2496,9 @@ const inputQueue = createInputQueue({
   pendingHandoff,
   ...contextRecovery,
   createAttachments: ({ assertCurrent }: { assertCurrent(): void }) => createHostAttachments({
-    getOwner: getCurrentDbClientSnapshot, assertCurrent,
+    getOwner: getCurrentDbClientSnapshot,
+    assertCurrent,
+    getRemoteTransfer: () => hostMediaTransfer,
   }),
   interactions,
   getMaker: () => {
@@ -4335,6 +4340,7 @@ async function disposeOwnerRuntime(): Promise<void> {
   stopMultiboxAutoUpdate();
   const remote = deviceLink;
   deviceLink = null;
+  hostMediaTransfer = null;
   configureHostComposerDraftAttachmentDownloader(null);
   remoteIdentityReady = false;
   endAuthRefreshes();
@@ -5149,15 +5155,16 @@ function startDeviceLink(): void {
     opts?: Parameters<MediaTransferPorts['deviceLinkApiFetch']>[1],
   ): Promise<T> =>
     serverApi<T>(apiPath, { ...opts, baseUrl: endpoint, cache: 'no-store', redactErrorDetails: true });
-  const hostMediaTransfer = createMediaTransfer({
+  hostMediaTransfer = createMediaTransfer({
     fetch: (url, init) => hostOutbound.outboundFetch(url, init),
     uploadFetch: (url, init) => hostOutbound.outboundFetch(url, init),
     deviceLinkApiFetch: hostMediaFetch,
     officialDeviceLinkApiFetch: hostMediaFetch,
     requireAppCapability: () => undefined,
   });
+  const activeMediaTransfer = hostMediaTransfer;
   configureHostComposerDraftAttachmentDownloader((ossKey, destination, integrity) =>
-    hostMediaTransfer.downloadToFile(ossKey, destination, integrity),
+    activeMediaTransfer.downloadToFile(ossKey, destination, integrity),
   );
   const worktree = hostWorktreeLifecycle ?? (hostWorktreeLifecycle = createHostWorktreeLifecycle(profileDir));
   if (!hostWorktreeProvisioning) {
@@ -5494,6 +5501,32 @@ function startDeviceLink(): void {
   groupTaskHandoff = sessionHandoff(id => id === currentDeviceId);
   const hostCompanionCanClaim = (botId: string) => companionAssembly?.runtime()?.canRun(botId) === true;
   deviceLink = createHostDeviceLink({
+    requestTaskMigration: createHostTaskMigrationHandler({
+      getDb: () => getDbClient(),
+      getSelfDeviceId: () => currentDeviceId ?? '',
+      isSessionBusy: (sessionId) => isHostTaskBusyForArchive(sessionId),
+      quiesceIdleRuntime: async (sessionId) => {
+        const maker = agentGraph?.maker;
+        const live = maker?.getSession(sessionId);
+        if (!maker || !live) return;
+        await withRehydrateCloseSuppressed(sessionId, () =>
+          maker.closeSessionIfCurrent(live, 'runtime-refresh', { onlyIfIdle: true }),
+        );
+        if (!maker.getSession(sessionId)) interactions.detach(sessionId, 'session_closed');
+      },
+      onSessionChanged: (sessionId, patch) => {
+        eventHub.publish({ type: 'session_changed', sessionId, patch });
+      },
+    }),
+    fetchLocalMediaToOss: createHostLocalMediaFetcher({
+      getOwner: getCurrentDbClientSnapshot,
+      assertCurrent: () => {
+        if (!account.authenticated || isAppSessionBoundaryPending()) {
+          throwIpcError('PRECONDITION_FAILED', 'Host account is not ready');
+        }
+      },
+      getRemoteTransfer: () => hostMediaTransfer,
+    }),
     invokeLearn: (channel, args, assertAuthorized) =>
       invokeHostLearnFromDevice(ipcRoute, instanceId, getActiveDataOwnerPushStamp(), channel, args, assertAuthorized),
     companionEntry,

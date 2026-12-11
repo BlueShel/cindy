@@ -173,7 +173,9 @@ import {
   normalizeAgentNetReportedName,
   parseDeviceRemoteSettingsRequest,
   parsePeerAppUpdateRequest,
+  type TaskMigrationView,
 } from '@cindy/device-link';
+import type { MediaFetchResult } from '../../desktop/src/main/device-link/mediaFetch.js';
 import { createStorageUsageChannel } from '../../desktop/src/main/instance-runtime/storageUsageChannel.js';
 
 export const HOST_DISPATCH_PORTS_WHILE_HELD = Object.freeze({
@@ -192,7 +194,7 @@ export const HOST_DISPATCH_PORTS_WHILE_HELD = Object.freeze({
   TASK_TAG_CHANNEL: 'read',
   requestFilePeer: 'refused-at-entry',
   stopFilePeers: 'read',
-  requestTaskMigration: 'unbound',
+  requestTaskMigration: 'service-gate',
   delegatedProviderShareGuestAccess: 'unbound',
   locallyProvenProviderShareDelegation: 'unbound',
   delegatedProviderShareLeases: 'unbound',
@@ -220,7 +222,7 @@ export const HOST_DISPATCH_PORTS_WHILE_HELD = Object.freeze({
   assertSharedTaskInvoke: 'read',
   sharedTaskMetadataTopic: 'read',
   sharedTaskAccessFailure: 'read',
-  fetchLocalMediaToOss: 'unbound',
+  fetchLocalMediaToOss: 'service-gate',
   MAX_SHARED_TASK_TOPICS: 'read',
   refreshSharedTaskPeer: 'read',
   releaseSharedTaskWatchesOnWorkdirChange: 'read',
@@ -362,6 +364,8 @@ export interface HostDeviceLinkPorts {
     holdGeneration(): number;
     directory(): Promise<readonly DeviceView[]>;
   };
+  requestTaskMigration?: (raw: unknown, assertAuthority: () => void) => Promise<TaskMigrationView>;
+  fetchLocalMediaToOss?: (arg: unknown) => Promise<MediaFetchResult>;
 }
 
 export interface RemotePushChange {
@@ -1639,6 +1643,30 @@ export function createHostDeviceLink(deps: HostDeviceLinkPorts) {
       return check;
     },
     dispatchLocalInvoke: invoke,
+    requestTaskMigration: async (raw) => {
+      refuseWhileHeld();
+      assertCurrent();
+      if (!deps.requestTaskMigration) throw new Error('MIGRATION_UNSUPPORTED');
+      const caller = getDeviceLinkInvokeContext();
+      const assertAuthority = () => {
+        refuseWhileHeld();
+        assertCurrent();
+        if (caller) assertPeerAccess(caller.controllerDeviceId);
+      };
+      const work = deps.requestTaskMigration(raw, assertAuthority);
+      pending.add(work);
+      try { const result = await work; assertAuthority(); return result; }
+      finally { pending.delete(work); }
+    },
+    fetchLocalMediaToOss: async (arg) => {
+      refuseWhileHeld();
+      assertCurrent();
+      if (!deps.fetchLocalMediaToOss) throwIpcError('UNSUPPORTED_CAPABILITY', 'Host media fetch is not available');
+      const work = deps.fetchLocalMediaToOss(arg);
+      pending.add(work);
+      try { const result = await work; assertCurrent(); return result; }
+      finally { pending.delete(work); }
+    },
     hasLocalChannel: (channel, args) => {
       if (!current()) return undefined;
       if (channel !== SESSION_BATCH_CHANNEL) return registry.has(channel);
