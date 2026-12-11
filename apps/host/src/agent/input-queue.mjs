@@ -117,8 +117,10 @@ function readRemoteWorkerAssignment(item, stored) {
 
 function composeInput(item, stored, handoff, remoteAssignment) {
   if (!item || typeof item.clientId !== 'string' || !item.clientId.trim()) throwIpcError('INVALID_PARAMS', 'clientId is required');
-  const text = typeof item.text === 'string' ? item.text : item.content;
-  if (typeof text !== 'string' || !text.trim()) throwIpcError('INVALID_PARAMS', 'message text is required');
+  const rawText = typeof item.text === 'string' ? item.text : item.content;
+  const hasAttachments = Array.isArray(item.files) && item.files.length > 0;
+  const text = typeof rawText === 'string' ? rawText : (hasAttachments ? '' : rawText);
+  if (typeof text !== 'string' || (!text.trim() && !hasAttachments)) throwIpcError('INVALID_PARAMS', 'message text is required');
   const agentKind = makerKind(stored.agentKind);
   if (!['claude-code', 'codex', 'pi', 'acp'].includes(agentKind)) throw new Error('invalid agent kind');
   const model = stored.model || '';
