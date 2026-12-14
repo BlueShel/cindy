@@ -97,6 +97,140 @@ test('mid-flight reset drops stale backfill broadcast on auth or owner boundary 
   assert.ok(warnLogs.some((msg) => msg.includes('auth boundary changed mid-flight')));
 });
 
+function createFakeTimers() {
+  let nextId = 1;
+  const pending = new Map<number, { fn: () => void; ms: number }>();
+  return {
+    pending,
+    timers: {
+      setTimeout: (fn: () => void, ms: number) => {
+        const id = nextId++;
+        pending.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout: (handle: unknown) => {
+        pending.delete(handle as number);
+      },
+    },
+    /** Fires the earliest pending timer with the given delay. */
+    fire(ms: number) {
+      for (const [id, entry] of pending) {
+        if (entry.ms !== ms) continue;
+        pending.delete(id);
+        entry.fn();
+        return true;
+      }
+      return false;
+    },
+  };
+}
+
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test('failed or timed-out startup backfill retries with backoff until applied', async () => {
+  const fake = createFakeTimers();
+  let hasModels = false;
+  let refreshCalls = 0;
+  let appliedBroadcasts = 0;
+
+  const backfill = createHostCodexModelBackfill({
+    isCurrent: () => true,
+    hasCodexLogin: () => true,
+    hasCodexModels: () => hasModels,
+    refreshLive: async () => {
+      refreshCalls += 1;
+      if (refreshCalls === 1) throw new Error('codex app-server model refresh timed out after 20000ms');
+      if (refreshCalls === 2) return false;
+      hasModels = true;
+      return true;
+    },
+    onApplied: () => {
+      appliedBroadcasts += 1;
+    },
+    log: { info: () => {}, warn: () => {} },
+    retryDelaysMs: [10, 20, 30],
+    recheckIntervalMs: 1000,
+    timers: fake.timers,
+  });
+
+  assert.equal(await backfill.request(), 'error');
+  assert.ok(fake.fire(10));
+  await flush();
+  assert.equal(refreshCalls, 2);
+  assert.ok(fake.fire(20));
+  await flush();
+  assert.equal(refreshCalls, 3);
+  assert.equal(appliedBroadcasts, 1);
+  assert.equal(hasModels, true);
+  assert.equal(fake.fire(30), false, 'no further retry after success');
+});
+
+test('retries stop when the runtime is no longer current', async () => {
+  const fake = createFakeTimers();
+  let current = true;
+  let refreshCalls = 0;
+
+  const backfill = createHostCodexModelBackfill({
+    isCurrent: () => current,
+    hasCodexLogin: () => true,
+    hasCodexModels: () => false,
+    refreshLive: async () => {
+      refreshCalls += 1;
+      return false;
+    },
+    onApplied: () => {},
+    log: { info: () => {}, warn: () => {} },
+    retryDelaysMs: [10],
+    recheckIntervalMs: 1000,
+    timers: fake.timers,
+  });
+
+  assert.equal(await backfill.request(), 'not-applied');
+  current = false;
+  assert.ok(fake.fire(10));
+  await flush();
+  assert.equal(refreshCalls, 1);
+  assert.ok(fake.fire(1000));
+  await flush();
+  assert.equal(refreshCalls, 1);
+  assert.equal(fake.pending.size, 0, 'recheck does not reschedule once stale');
+});
+
+test('periodic recheck re-runs an exhausted backfill while models stay empty', async () => {
+  const fake = createFakeTimers();
+  let hasModels = false;
+  let shouldApply = false;
+  let refreshCalls = 0;
+
+  const backfill = createHostCodexModelBackfill({
+    isCurrent: () => true,
+    hasCodexLogin: () => true,
+    hasCodexModels: () => hasModels,
+    refreshLive: async () => {
+      refreshCalls += 1;
+      if (!shouldApply) return false;
+      hasModels = true;
+      return true;
+    },
+    onApplied: () => {},
+    log: { info: () => {}, warn: () => {} },
+    retryDelaysMs: [],
+    recheckIntervalMs: 1000,
+    timers: fake.timers,
+  });
+
+  assert.equal(await backfill.request(), 'not-applied');
+  assert.equal(await backfill.request(), 'skipped-exhausted');
+  shouldApply = true;
+  assert.ok(fake.fire(1000));
+  await flush();
+  assert.equal(refreshCalls, 2);
+  assert.equal(hasModels, true);
+  assert.ok(fake.fire(1000), 'recheck keeps running');
+  await flush();
+  assert.equal(refreshCalls, 2, 'no refresh once models are present');
+});
+
 test('post-login reset clears exhaustion and retries backfill cleanly', async () => {
   let loggedIn = true;
   let shouldApply = false;
